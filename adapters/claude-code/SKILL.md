@@ -1,6 +1,6 @@
 ---
 name: fanout
-description: Use whenever 2+ work-items are on the table in one session - a board with several Open tickets, a multi-finding fix wave, several asks in one or successive user messages - BEFORE starting any of them, and AGAIN when new items arrive mid-session (re-batch; do not queue new asks behind the current item). Not just for when a fan-out is already decided - this tool is HOW you decide: it computes the MSPs (one MSP = one branch = one PR), splits each into clusters (the unit one agent owns and walks sequentially), carries dependency edges at cluster granularity so one blocked leaf never gates its siblings, and tiers each cluster by blast radius x complexity. Stack-agnostic: it reasons about edited files and declared dependencies, never about what kind of thing is being built. The project supplies the risk-marker taxonomy and any graph path; this tool bakes in no project paths.
+description: "Plan two or more work-items before building. Replan when items arrive. Predict edited files, group changes into independently shippable MSPs and ordered clusters, and assign risk tiers."
 ---
 
 # fanout
@@ -8,27 +8,17 @@ description: Use whenever 2+ work-items are on the table in one session - a boar
 Turn "fan out only on disjoint files" from manual judgment into a computed plan -
 and, with `--exec`, into the dispatch itself.
 
-**Boundary: fanout takes stated work to open draft PRs; a consumer takes it from there.**
-
-**Planning touches no git at all** - JSON in, JSON out, deterministic, seconds.
-
-**`--exec` does touch git**, and it is worth being exact about how far, because that
-is what decides whether you point it at a repo you care about. Per MSP it cuts a
-branch and a worktree, dispatches one agent per cluster inside that tree, and when the
-MSP's last cluster succeeds it commits, pushes, and hands the branch to `--pr-exec`
-for a DRAFT PR. What it never does is merge, gate, verify or close anything: the gated
-spine and the close-out stay with the CONSUMER, whatever your setup uses to prove a
-change is right.
-
-Use `--exec` when you want the plan EXECUTED rather than followed by hand; leave it
-off when the consumer is doing its own dispatching, or when you want a plan and
-nothing else.
+Planning reads inputs and returns JSON. Optional `--exec` builds in isolated
+worktrees and hands the edits back to the caller for review. Workers must leave
+changes uncommitted. Never publish from a worker.
 
 ## Use it
 
+Run these examples from the target repository. Replace `<fanout.py>` with the absolute path to the script at the root of the fanout checkout.
+
 **From plain asks (fanout does the recon):**
 
-`python3 ~/.claude/skills/fanout/fanout.py --asks <asks.txt> --recon-exec 'claude -p {prompt}' [--graph <graph.json>] --emit-items items.json --risk-markers <a,b,c>`
+`python3 "<fanout.py>" --asks <asks.txt> --recon-exec 'claude -p {prompt}' [--graph <graph.json>] --emit-items items.json --risk-markers <a,b,c>`
 
 One ask per line. Fanout runs one recon worker per ask, in parallel, and each
 returns the leaves that ask decomposes into - with a `task`, the files it will
@@ -39,11 +29,12 @@ for net-new work with nothing to grep - the directory structure. `--emit-items`
 writes the derived items so they can be read and corrected before anything is
 built.
 
-Recon workers inherit the user's global Stop hooks, which can force a final prose message and lose the JSON; pass `--settings <a file containing {"disableAllHooks": true}>` in the `--recon-exec` template.
+Keep all host hooks active. Re-run incomplete recon and resolve missing
+producer references before dispatch. A partial report cannot authorize a build.
 
 **From items you already have:**
 
-`python3 ~/.claude/skills/fanout/fanout.py --items <items.json> [--graph <graph.json>] --risk-markers <a,b,c> [--serial-verify-markers <d,e>] [--trajectories <store.jsonl> | --no-trajectories]`
+`python3 "<fanout.py>" --items <items.json> [--graph <graph.json>] --risk-markers <a,b,c> [--serial-verify-markers <d,e>] [--trajectories <store.jsonl> | --no-trajectories]`
 
 Each item may carry an optional `complexity` (`simple` | `complex`) and `type`
 (`fix` | `feature` | `port` | `design` | `sweep` | `contract`). `complexity`
@@ -65,31 +56,26 @@ identical in a transcript and loses the whole speed win. `--exec` dispatches it:
 
 `... --exec 'claude -p {prompt}' --concurrency 4 [--dry-run] [--run-log run.jsonl]`
 
-**One branch per MSP is not a flag - it is what "one MSP = one PR" means.**
-`--exec` cuts a branch and a git worktree for every MSP off `--base` (default:
-the current branch), and dispatches that MSP's clusters inside it. The clusters
-of one MSP share its tree, which is safe because they are file-disjoint by
-construction. When an MSP's LAST cluster succeeds, its work is committed,
-pushed, and handed to `--pr-exec`:
+Each MSP gets a clean worktree off `--base` (default HEAD). Independent trees
+run in parallel. Within one tree the CLI runs one cluster at a time to attribute
+writes. Before accepting a cluster it requires exit zero, exactly one
+`{item, status, files_changed, notes}` JSON line per leaf in order, status
+`ok`, a unique list of relative paths and notes of at most 200 characters.
+Use stdout for reports and stderr for diagnostics. Git-visible changes must
+match the reported paths and each leaf's edit list, including shared files.
+Leave changes unstaged. Check saved plans against the current work-set.
+Ignored files and writes outside the tree are outside this check. Only run
+trusted workers with permission to edit their assigned files.
 
-`--pr-exec 'gh pr create --draft --base {base} --head {branch} --title {title}'`
-
-A failed cluster blocks its MSP, so a half-built MSP never commits and never
-opens a PR.
-
-A cluster that depends on ANOTHER MSP waits for that MSP to be committed, not
-merely built, and its producer's branch is merged into this tree before the
-agent starts - otherwise the consumer would work in a different tree and build
-against the base revision, honouring the dependency in timing only. Its PR
-therefore stacks on the producer's. `--no-push` commits without pushing; `--no-branches` is an escape
-hatch for a scratch repo or a non-git directory, and it is reported in the
-result rather than silently producing no branches.
-
-It dispatches **one agent per CLUSTER**, not per item - the cluster is the unit
-one agent owns, and everything that must serialize is already inside it. A
-cluster with no `cluster_after` edge starts immediately whatever MSP it belongs
-to; one with an edge starts the moment ITS producer finishes, never when an
-unrelated slow neighbour does. Priority goes to whatever unblocks the most work.
+The executor leaves dirty worktrees in `msps` with `status: review-required`,
+`path`, `branch` and `base`. Review each diff and run your project's checks before
+committing or publishing. Cross-MSP consumers stay blocked with a nonzero
+exit until you integrate the producer and replan the remaining work on the
+updated base. Inspect partial work before a fresh run. The CLI rejects
+`--resume`, `--pr-exec` and `--no-return-contract` during execution.
+`--no-push` is redundant. Reserve `--no-branches` for small disposable scratch
+directories. It runs serially and hashes the directory before and after each
+worker, excluding Git internals and the run directory.
 
 Each agent receives its cluster as a JSON brief - the leaves in dependency
 order, and per leaf: `task`, `edit`, `read`, `acceptance`, and `file_notes` when
@@ -101,9 +87,7 @@ order and to emit one contract line per leaf; those land in `returns`, while
 **`task` is what tells the agent what to DO, and it comes from the item.** An
 item without one dispatches an agent whose entire brief is a name, so the plan
 lists those under `underspecified` rather than letting the run look normal while
-the work is guesswork. Because same-wave items are file-disjoint by
-construction, one shared working tree is safe - worktrees only matter if you want
-per-item commits.
+the work is guesswork.
 
 - The command template is split into argv BEFORE substitution, so a prompt
   containing quotes, newlines or `;` can never be re-read as shell syntax. No shell.
@@ -119,8 +103,8 @@ per-item commits.
   every runtime has, instead of a capability the host must provide.
 
 The runner guarantees DISPATCH - order, concurrency, dependencies. It says
-nothing about whether the spawned agent did good work; review and the
-verification gates still apply exactly as before.
+nothing about whether the changes meet the acceptance criteria. Review the
+diff and run the relevant checks before publishing.
 
 ### Keeping the ORCHESTRATOR's context small
 
@@ -129,27 +113,21 @@ re-sends that context - so unbounded worker reports are the dominant cost of a
 long run, and the least visible one (each report looks reasonable on its own).
 Two mechanisms bound it:
 
-- **A return contract.** Each worker is asked for ONE line of JSON
-  (`{item, status, files_changed, notes}`). The runner keeps that
-  structured line in the record and leaves everything else in
-  `<run-dir>/items/<name>.out`. Measured on a deliberately chatty worker: 343
-  bytes in the record against 15 KB on disk. `--no-return-contract` opts out.
-  **When you dispatch subagents yourself rather than via `--exec`, ask for the
-  same shape** - the lever is the bounded return, not the runner.
+- **A return contract.** Each worker returns one JSON object per leaf
+  (`{item, status, files_changed, notes}`). The runner keeps the
+  structured results in the record. Emit one line per leaf, in brief order.
+  Send progress and diagnostics to stderr.
+  Use the same shape when dispatching workers directly.
 - **Run state on disk.** `--run-dir` (default `.fanout/<plan_id>`) holds
   `plan.json`, `state.json` and per-item output, written after EVERY completion.
-  So the run's state does not have to live in anyone's context, an interrupted
-  run resumes with `--resume`, and a handoff to a fresh orchestrator is a
-  directory rather than a summary. `--resume` refuses to run against a different
-  `plan_id`, because prior results describe a different work-set.
+  Inspect the records and worktrees before replanning interrupted work.
 
-Workers are given `FANOUT_ITEM`, `FANOUT_PLAN_ID`, `FANOUT_TIER` and
-`FANOUT_FILES` in their environment, so a script worker can satisfy the contract
-without parsing its prompt.
+Workers receive `FANOUT_ITEMS`, `FANOUT_PLAN_ID`, `FANOUT_TIER` and
+`FANOUT_FILES`. Use the brief to identify each leaf's assigned files when
+a cluster contains several leaves.
 
-**Do not hand a run off mid-item.** Reproduce-then-verify evidence has to sit in
-ONE transcript for a verification gate to see both halves; hand over at item
-boundaries only.
+Keep the original symptom and verification evidence together when handing
+off an item for review.
 
 - `--graph` (optional): a graphify `graph.json` (node-link). Per-repo, or the
   merged multi-repo graph (run graphify from the repos' common parent dir).
@@ -216,23 +194,8 @@ Output JSON:
   want the shape of the plan, since each carries a full prompt and they dominate
   the output on a wide batch.
 - `cluster_after`: cluster index -> the clusters whose build must finish first.
-  Carried by the CLUSTER that needs it, never by its MSP: if one of B's five
-  leaves depends on A, that leaf's cluster waits and B's other four start at
-  once. Every cluster NOT listed here starts immediately.
-- `waves`: **deprecated** - a barrier schedule, kept only so existing consumers
-  do not break. Dispatch off `clusters` + `cluster_after` instead: a barrier
-  makes an item wait on unrelated slow neighbours, an edge makes it wait only on
-  its actual predecessor. Historically: ONE GLOBAL execution schedule over ALL items (the batch's ordered
-  plan). Items in one wave are mutually conflict-free (no shared file, no shared
-  contract_group) AND have no `after` path between them -> run concurrently;
-  each wave starts from the INTEGRATED result of the waves before it
-  (merge/rebase between waves, or one owner stepping through). `after` consumers
-  always land in a later wave than their producers; hubs go early (the shared
-  spine, e.g. a models.py contract, integrates before its dependents fan out). A
-  big cluster is NOT a serialize-everything verdict - a real 92-item set
-  decomposes to 18 waves with wave 1 running 25 items concurrently; only a
-  clique tail (N items all editing one file) is irreducibly one-at-a-time. A
-  cluster's internal order = the global waves filtered to its members.
+  Use these edges for dispatch. Cross-MSP edges require integration before
+  dependent builds. `waves` and `ready_after` are internal planning data.
 - `coupling_review`: for each file-disjoint, NOT-co-clustered PAIR that carries a soft
   coupling signal, an entry `{pair, signals, default}`. Signals: `import-adjacent`
   (their files are one hop apart in the graph), `shared-risk-marker:<M>` (the SAME
@@ -276,15 +239,6 @@ Output JSON:
   reason (e.g. `"history: 1 reverted, 2 prior traps"`). Absent otherwise.
 
 Execution-cost outputs (additive - clustering and merge safety are unchanged):
-- `ready_after`: per item, the items that must INTEGRATE before it starts (its
-  declared `after` producers + any conflicting item scheduled earlier). This is
-  the DAG the waves flatten. **Prefer it over `waves`**: waves are a barrier, so
-  every item pays for the slowest member of the wave before it, while
-  `ready_after` lets you PIPELINE - start each item the moment ITS predecessors
-  land - so wall-clock tracks the critical path instead of the sum of per-wave
-  maxima. Same safety: an item never starts before something it shares a file or
-  a `contract_group` with. Map it to the Workflow tool's `pipeline()`; `waves`
-  remains for consumers that want the simpler `parallel()` chain.
 - `context_packs`: per item, `{edit: [...], read: [...]}` - the files to change
   plus their graph neighbours. **Hand the pack to the agent** instead of letting
   it hunt: locating the work (grep/glob/open) is where a subagent's tokens
@@ -318,22 +272,10 @@ across waves and WITHIN one, since a wave wider than your concurrency cap queues
   independent. The signals are a HINT; the failure this prevents is parallelizing
   coupled-but-file-disjoint halves of one contract (what file-overlap clustering
   misses) - catch them here, or declare them up front with `contract_group`.
-- **Execute `ready_after` as a pipeline (preferred), or `waves` as a barrier
-  chain** - parallel background agents, or the Workflow tool's
-  `pipeline()`/`parallel()` with worktree isolation (skill-directed use of the
-  Workflow tool is authorized). `ready_after` maps to `pipeline()`: each item
-  starts when ITS predecessors integrate, so nothing idles waiting on an
-  unrelated slow neighbour. `waves` maps to a serial chain of `parallel()` steps
-  - simpler, but every item pays for the slowest member of the preceding wave.
-  Hand each agent its `context_packs` entry, and take the `coalesce` groups as
-  single agents where you want fewer spawns. Do NOT run disjoint items one-at-a-time, and do NOT
-  treat a big cluster as one serial lump - the waves ARE its internal
-  parallelism. Sequential (e.g. subagent-driven) execution is for clique tails
-  and coupled chains only. The speed win is real only if you actually fan out; a
-  careful orchestrator defaults to serial and loses it otherwise. How clusters
-  become MSPs/PRs: this planner computes `msps`, and that is the definition - a
-  serialize-together cluster ships as ONE PR; `after` orders separate MSPs without
-  merging them. Who ships them is the consumer's business.
+- **Dispatch `cluster_briefs` using `cluster_after` and `msps`.** Pass
+  `context_packs` and respect the ordered leaves inside each cluster. Use
+  parallel workers on independent trees and reconcile each result before
+  releasing its dependents. Leave checks and publication to the caller.
 - Risk markers match a WORD of the path, case-insensitively - `auth` fires on
   `types/AuthResponse.ts` and on `app/auth/route.ts`, but NOT inside
   `(unauthenticated)`. A marker containing a separator (`api/auth`, `.sql`) is
@@ -350,31 +292,14 @@ across waves and WITHIN one, since a wave wider than your concurrency cap queues
   history bump) and `complexity` when the item supplies it. `cheap` requires BOTH
   mechanical and low-blast-radius: path markers alone send the capable model to
   one-word copy changes and the cheap model to hard refactors.
-- Every run reconciles ITSELF - no flag, nothing to remember. The result carries
-  `reconcile`, comparing predicted files against what each cluster reported
-  changing, and a cross-MSP collision exits NON-ZERO even when every cluster
-  succeeded: the clusters all worked and the PLAN was still wrong. A miss inside an item's
-  own MSP is noise; a miss landing in another MSP's file set means the two were
-  not disjoint and the plan parallelized a real collision. A cross-MSP touch of
-  a declared `--shared-files` file is NOT one: `reconcile` reports it as severity
-  `shared-file` with its integration order (`shared_overlaps`) and the run does
-  not fail.
-- **VERIFY-MODE: fan out the verification the same way you fan out the build (the
-  canonical rule, work-type-agnostic - fix, net-new feature, AND port all use it;
-  it is the verify twin of the trust-boundary line above).** Read each leaf's
-  verify-mode off the project's surface markers (same idea as the risk-markers): a
-  leaf whose surface is authed deployed-UI verifies SERIALLY on the orchestrator
-  (ONE authenticated session - parallel agents cannot each drive it; a
-  standalone/automation browser is unauthed); a data / by-value leaf's verification
-  OFFLOADS to a verifier-agent pool (session-less, cheap tier, one per leaf,
-  returning `{leaf, observed_value, sha, pass, evidence}`). What NEVER fans out: the
-  gate-read + judgment - the shipped "verified" claim (and any Stop verification
-  hook) is keyed to the ORCHESTRATOR, whose transcript a subagent's read does not
-  enter, so the orchestrator does the ONE cheap confirming read itself and cites the
-  value. The project loop skill names the markers + the by-value channel.
-  `verify_mode` is now a COMPUTED output - pass `--serial-verify-markers` and
-  dispatch `offload` leaves to the checker pool, `serial` ones to the
-  orchestrator.
+- Review `reconcile` for any unplanned writes. Even an unplanned file
+  labeled `noise` blocks the executor. A declared overlap marked `shared-file`
+  contributes to `shared_overlaps` and carries its integration order. Any
+  edit outside the assigned list still fails.
+- **Use `verify_mode` to assign checks.** Set `--serial-verify-markers` for
+  steps such as an authenticated UI check that need your session. Keep those
+  `serial` checks with the orchestrator. You can delegate `offload` checks
+  such as fixture comparisons. Review the evidence for every leaf yourself.
 - **Tier REVIEW depth by the same risk**, not just the model: `top` leaves get a
   full adversarial review, `cheap` leaves an orchestrator diff-glance. The
   orchestrator still reviews every diff and does all gating/shipping - parallelism
@@ -394,8 +319,8 @@ across waves and WITHIN one, since a wave wider than your concurrency cap queues
   it; a BE endpoint and its FE consumers) read as "parallel" unless you declare
   `after` on the consumers - recon/triage is where those edges are discovered,
   and declaring them is part of scaffolding the items JSON. With `after`
-  declared, `waves` handles the rest (producer early, consumers together later -
-  the Workflow serial `agent()` -> `parallel()` shape). Without it, conflict
+  declared, `cluster_after` and the leaf order capture the dependency.
+  Without it, conflict
   structure alone often approximates contract-first (hubs early) but is NOT
   semantic dependency - do not rely on the accident.
 - File-level granularity: two agents editing different symbols in the SAME file still
@@ -413,7 +338,5 @@ across waves and WITHIN one, since a wave wider than your concurrency cap queues
   precise joins.
 
 ## Related
-- Whatever your setup uses to review, merge and verify - fanout stops at the
-  draft PR and that half is a consumer's.
 - `graphify` - produces the optional `graph.json` this reads.
 - A trajectory-memory store (whichever MCP/plugin the setup provides) - the optional history this reads for history-aware tiering + the `regression-history` coupling signal.

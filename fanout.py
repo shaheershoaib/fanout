@@ -1026,7 +1026,7 @@ def plan(items, graph_path, risk_markers, trajectories=None,
     blind = sorted(it["name"] for it in items if not it.get("files"))
     if blind:
         result["unpredicted"] = blind
-    result["plan_id"] = plan_id(result)
+    result["plan_id"] = plan_id(result, items)
     return result
 
 
@@ -1121,13 +1121,14 @@ def _named_order(items, msps, names):
 # becomes a SUBPROCESS concern, which every runtime has.
 
 
-def plan_id(plan_obj):
-    """Stable short hash of a plan, so a run log can be tied to the plan it
-    claims to have executed - 'was the parallel plan actually run in parallel?'
-    becomes checkable instead of assumed."""
-    body = {k: v for k, v in plan_obj.items() if k != "plan_id"}
+def plan_id(plan_obj, items):
+    """Bind the reviewed plan to its ordered inputs, even with --no-briefs."""
+    # Recon diagnostics are attached after planning. JSON turns integer
+    # cluster indexes into strings, so sort those keys the same way on reload.
+    body = {k: v for k, v in plan_obj.items() if k not in ("plan_id", "recon")}
+    body["cluster_after"] = {str(k): v for k, v in body["cluster_after"].items()}
     return hashlib.sha256(
-        json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+        json.dumps([items, body], sort_keys=True).encode("utf-8")).hexdigest()[:12]
 
 
 # What a worker must hand back. A caller's context grows by whatever its workers
@@ -1318,11 +1319,16 @@ def run_recon(asks, exec_template, concurrency=4, cwd=None, poll=0.2,
                     text = f.read()
             except OSError:
                 pass
-        parsed = [r for r in parse_returns(text) if isinstance(r.get("items"), list)]
-        got = parsed[-1]["items"] if parsed else []
+        parsed = parse_returns(text)
+        structured = [line for line in text.splitlines() if line.lstrip().startswith(("{", "["))]
+        got = parsed[0].get("items") if len(parsed) == len(structured) == 1 else []
+        if not isinstance(got, list):
+            got = []
         kept = []
         for it in got:
-            if not isinstance(it, dict) or not it.get("name") or not it.get("files"):
+            if (not isinstance(it, dict) or not isinstance(it.get("name"), str)
+                    or not it["name"].strip() or not isinstance(it.get("files"), list)
+                    or not it["files"] or any(not isinstance(f, str) or not f for f in it["files"])):
                 continue
             name = str(it["name"])
             while name in seen:                      # two asks can pick one name
@@ -1335,6 +1341,8 @@ def run_recon(asks, exec_template, concurrency=4, cwd=None, poll=0.2,
         if not kept:
             entry["error"] = ("recon returned no usable items - this ask "
                               "produced no work and no PR")
+        elif proc.returncode or len(got) != len(kept) or len(parsed) != 1:
+            entry["error"] = "recon failed or returned an ambiguous or partial report"
         report.append(entry)
 
     while pending or running:
@@ -1352,9 +1360,9 @@ def run_recon(asks, exec_template, concurrency=4, cwd=None, poll=0.2,
                        FANOUT_GRAPH=graph_path or "")
             out_path = os.path.join(tmp, "ask-%d.out" % idx)
             out = open(out_path, "w", encoding="utf-8")
-            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=out,
-                                    stderr=subprocess.STDOUT)
-            running[idx] = (proc, ask, [out], out_path, time.time())
+            err = open(os.path.join(tmp, "ask-%d.err" % idx), "w", encoding="utf-8")
+            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=out, stderr=err)
+            running[idx] = (proc, ask, [out, err], out_path, time.time())
         if running:
             time.sleep(poll)
     if scratch:
@@ -1405,12 +1413,14 @@ def prepare_worktrees(msps, base, root, repo=None, prefix="fanout/"):
         # `api-users`. Two MSPs sharing one worktree path would have them
         # editing each other's files on one branch - the exact thing MSPs
         # exist to prevent - so disambiguate rather than collide.
-        if label in taken:
+        if label in (".", ".."):
+            raise ValueError("invalid worktree label")
+        while label in taken:
             label = "%s-%d" % (label, i)
         taken.add(label)
         branch, path = prefix + label, os.path.join(root, label)
         if not os.path.exists(path):
-            # A second run - or a --resume after the tree was cleaned up - finds
+            # A second run after a tree was cleaned up may find
             # the branch already there. Reuse it instead of failing: `-b` on an
             # existing branch is an error, and refusing to start is the wrong
             # answer when the work is sitting on that branch.
@@ -1425,40 +1435,87 @@ def prepare_worktrees(msps, base, root, repo=None, prefix="fanout/"):
     return out
 
 
-def finish_msp(tree, members, pr_template=None, repo=None, base="main",
-               push_remote="origin"):
-    """Commit an MSP's work, push its branch, and hand it to `--pr-exec`.
+def _snapshot(root, run_dir=None, tree=None):
+    """Fingerprint the diff (or a small scratch directory) for one cluster."""
+    if tree:
+        if (_git(["rev-parse", "HEAD"], cwd=root) != tree["base"]
+                or _git(["branch", "--show-current"], cwd=root) != tree["branch"]
+                or os.path.realpath(_git(["rev-parse", "--show-toplevel"], cwd=root))
+                != os.path.realpath(root)):
+            raise RuntimeError("stale or unexpected worktree, branch or HEAD")
+        git_dir = _git(["rev-parse", "--absolute-git-dir"], cwd=root)
+        if any(os.path.exists(os.path.join(git_dir, flag)) for flag in
+               ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
+            raise RuntimeError("unfinished Git integration")
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
+            cwd=root)
+        paths = []
+        for record in status.split(b"\0"):
+            if record:
+                if record[:2] in (b"AA", b"DD") or b"U" in record[:2]:
+                    raise RuntimeError("unresolved Git conflict")
+                if record[:1] not in (b" ", b"?"):
+                    raise RuntimeError("worker left staged changes")
+                paths.append(os.fsdecode(record[3:]))
+    else:
+        paths = []
+        skip = os.path.realpath(run_dir) if run_dir else None
+        def fail(exc):
+            raise exc
+        for directory, dirs, files in os.walk(root, onerror=fail):
+            for name in list(dirs):
+                path = os.path.join(directory, name)
+                if name == ".git" or os.path.realpath(path) == skip:
+                    dirs.remove(name)
+                elif os.path.islink(path):
+                    dirs.remove(name)
+                    files.append(name)
+            paths.extend(os.path.relpath(os.path.join(directory, f), root) for f in files)
 
-    Runs only when every cluster of the MSP succeeded - a failed cluster blocks
-    its MSP, so a half-built MSP never reaches here and never opens a PR.
-    Opening the PR is a shell-out: the auth, the template and the host are the
-    caller's, and fanout holds none of them."""
-    path = tree["path"]
-    if not _git(["status", "--porcelain"], cwd=path, check=False):
-        return {"msp": tree["label"], "status": "no-changes"}
-    _git(["add", "-A"], cwd=path)
-    title = "%s: %s" % ("feat" if len(members) > 1 else "change",
-                        ", ".join(members[:3]))
-    _git(["commit", "-q", "-m", title], cwd=path)
-    result = {"msp": tree["label"], "branch": tree["branch"], "status": "committed",
-              "sha": _git(["rev-parse", "HEAD"], cwd=path)}
-    if push_remote:
-        push = subprocess.run(["git", "push", "-u", push_remote, tree["branch"]],
-                              cwd=path, capture_output=True, text=True)
-        result["pushed"] = push.returncode == 0
-        if push.returncode != 0:
-            result["push_error"] = (push.stderr or "").strip()[:400]
-            return result
-    if pr_template:
-        argv = shlex.split(pr_template)
-        argv = [a.replace("{branch}", tree["branch"]).replace("{base}", base)
-                 .replace("{title}", title)
-                 .replace("{items}", ", ".join(members)) for a in argv]
-        pr = subprocess.run(argv, cwd=path, capture_output=True, text=True)
-        result["pr_exit"] = pr.returncode
-        result["pr_output"] = (pr.stdout or pr.stderr or "").strip()[:400]
-        result["status"] = "pr-opened" if pr.returncode == 0 else "pr-failed"
+    result = {}
+    for name in paths:
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            result[name] = ("link", os.readlink(path))
+        elif os.path.isfile(path):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for block in iter(lambda: f.read(131072), b""):
+                    h.update(block)
+            result[name] = (os.stat(path).st_mode, h.digest())
+        elif not os.path.lexists(path):
+            result[name] = "deleted"
+        else:
+            raise RuntimeError("unsupported changed path: " + name)
     return result
+
+
+def _reports(text, members):
+    """Reject ambiguous JSON and require exactly one bounded result per leaf."""
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("duplicate result key")
+        return dict(pairs)
+
+    reports = []
+    for line in text.splitlines():
+        if not line.lstrip().startswith(("{", "[")):
+            continue
+        r = json.loads(line, object_pairs_hook=unique)
+        if not isinstance(r, dict) or set(r) != {"item", "status", "files_changed", "notes"}:
+            raise ValueError("unexpected report shape")
+        files = r["files_changed"]
+        if (not isinstance(r["notes"], str) or len(r["notes"]) > 200
+                or r["status"] not in ("ok", "failed") or not isinstance(files, list)
+                or any(not isinstance(f, str) or not f or os.path.isabs(f)
+                       or ".." in f.split("/") or os.path.normpath(f) != f for f in files)
+                or len(files) != len(set(files))):
+            raise ValueError("invalid worker report")
+        reports.append(r)
+    if [r["item"] for r in reports] != members:
+        raise ValueError("reports must match planned leaves exactly, in order")
+    return reports
 
 
 def cluster_order(clusters, edges, items):
@@ -1623,7 +1680,7 @@ def run_plan(plan_obj, items, exec_template, concurrency=4, dry_run=False,
     within = plan_obj.get("ready_after", {})
     # clusters arrive already ordered, so there is no schedule to consult
     order = []
-    pid = plan_obj.get("plan_id") or plan_id(plan_obj)
+    pid = plan_obj.get("plan_id")
 
     def label(i):
         return clusters[i][0] if len(clusters[i]) == 1 else "cluster-%d" % i
@@ -1643,112 +1700,100 @@ def run_plan(plan_obj, items, exec_template, concurrency=4, dry_run=False,
     msp_of = {n: i for i, g in enumerate(msps) for n in g}
     cluster_msp = {i: msp_of.get(m[0], 0) for i, m in enumerate(clusters)}
     trees, msp_results = {}, []
-    if branches and not dry_run and exec_template:
-        try:
+    if concurrency < 1:
+        raise ValueError("concurrency must be positive")
+    if len(by_name) != len(items) or sorted(n for group in clusters for n in group) != sorted(by_name):
+        raise ValueError("cluster leaves do not match the work-set")
+    if any(set(packs.get(n, {}).get("edit", [])) != set(item.get("files", []))
+           for n, item in by_name.items()):
+        raise ValueError("saved plan edit lists differ from the work-set")
+    if "cluster_after" not in plan_obj or edges != cluster_after(items, clusters):
+        raise ValueError("saved plan dependencies differ from the work-set")
+    if "cluster_briefs" in plan_obj and any(
+            briefs.get(i) != render_cluster_prompt(members, by_name, packs, cluster_tier(i),
+                                                    order, None, RETURN_CONTRACT)
+            for i, members in enumerate(clusters)):
+        raise ValueError("saved plan briefs differ from the work-set")
+    if pid != plan_id(plan_obj, items):
+        raise ValueError("saved plan or inputs changed, regenerate the plan before dispatch")
+    if not dry_run:
+        if resume or pr_template or not contract:
+            raise ValueError("execution requires fresh work, structured results and manual publication")
+        if len({_safe(label(i)) for i in range(len(clusters))}) != len(clusters):
+            raise ValueError("ambiguous cluster output names")
+        if branches:
             repo_root = _git(["rev-parse", "--show-toplevel"], cwd=cwd)
-            ref = base or _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd)
+            ref = _git(["rev-parse", "--verify", "--end-of-options", (base or "HEAD") + "^{commit}"], cwd=cwd)
             trees = prepare_worktrees(msps, ref, worktree_root or
-                                      os.path.join(repo_root, ".fanout", "trees"),
-                                      repo=cwd)
-        except (RuntimeError, OSError) as exc:
-            # Not a git repo, or worktrees unavailable: run in one shared tree
-            # and SAY so, rather than silently producing no branches and no PRs.
-            msp_results.append({"status": "no-branches", "reason": str(exc)[:200]})
-            trees = {}
+                                      os.path.join(repo_root, ".fanout", "trees"), repo=cwd)
+            for tree in trees.values():
+                tree["base"] = ref
+                if _snapshot(tree["path"], tree=tree):
+                    raise RuntimeError("dirty initial worktree: " + tree["path"])
+        else:
+            # A shared scratch directory has no per-MSP isolation.
+            concurrency = 1
 
     pending = cluster_order(clusters, edges, items)
     status, running, records = {}, {}, []
-    finished = {}          # msp index -> branch, once its work is committed
-
     state = {"plan_id": pid, "items": {}}
     if run_dir and not dry_run:
         os.makedirs(os.path.join(run_dir, "items"), exist_ok=True)
         with open(os.path.join(run_dir, "plan.json"), "w", encoding="utf-8") as f:
-            json.dump(plan_obj, f, indent=2)   # the plan IS the state: keep it beside the log
-        if resume:
-            prior = load_state(run_dir)
-            if prior.get("plan_id") not in (None, pid):
-                raise ValueError("--resume against a DIFFERENT plan (%s != %s): the "
-                                 "work-set changed, so prior results do not apply"
-                                 % (prior.get("plan_id"), pid))
-            state["items"] = prior.get("items", {})
-            for i in list(pending):
-                if state["items"].get(label(i), {}).get("status") == "ok":
-                    pending.remove(i)
-                    status[i] = "ok"
-                    records.append({"item": label(i), "cluster": label(i),
-                                    "status": "resumed", "exit": 0})
-            # An MSP whose clusters all succeeded in a PRIOR run was committed
-            # then. Without re-deriving that, a consumer of it waits on an MSP
-            # nothing will ever finish again and is blocked as unsatisfiable -
-            # so --resume could never complete a batch with a cross-MSP edge,
-            # which is the case resume exists for.
-            for m, tree in trees.items():
-                mine = [c for c, mm in cluster_msp.items() if mm == m]
-                if mine and all(status.get(c) == "ok" for c in mine):
-                    finished[m] = tree["branch"]
+            json.dump(plan_obj, f, indent=2)
 
     def ok(i):
-        for d in edges.get(i, []):
-            if status.get(d) != "ok":
-                return False
-            # A cross-MSP producer must also be COMMITTED, because the consumer
-            # works in a different tree: waiting for the producer's build is
-            # useless if its code is not visible here. Same-MSP producers share
-            # the tree, so their work is already on disk.
-            other = cluster_msp.get(d)
-            if trees and other != cluster_msp.get(i) and other not in finished:
-                return False
-        return True
+        if trees and any(cluster_msp[j] == cluster_msp[i] for j in running):
+            return False  # one writer per working tree, so changes can be attributed
+        return all(status.get(d) == "ok" and (not trees or cluster_msp[d] == cluster_msp[i])
+                   for d in edges.get(i, []))
 
     def doomed(i):
         return any(status.get(d) in ("failed", "blocked") for d in edges.get(i, []))
 
+    snapshots = {}
     while pending or running:
         for i in [i for i, (p, _, _) in running.items() if p.poll() is not None]:
             proc, started, handles = running.pop(i)
-            for h in handles:
-                h.close()
-            status[i] = "ok" if proc.returncode == 0 else "failed"
+            out, err = handles
+            err.close()
+            m = cluster_msp[i]
+            tree = trees.get(m)
             record = {"item": label(i), "cluster": label(i), "items": clusters[i],
-                      "tier": cluster_tier(i),
-                      "status": status[i], "exit": proc.returncode,
+                      "tier": cluster_tier(i), "status": "failed", "exit": proc.returncode,
                       "seconds": round(time.time() - started, 2)}
             if run_dir:
-                out_path = os.path.join(run_dir, "items", "%s.out" % _safe(label(i)))
-                try:
-                    with open(out_path, encoding="utf-8", errors="replace") as f:
-                        text = f.read()
-                except OSError:
-                    text = ""
-                returned = parse_returns(text)
-                if returned:
-                    # `returned` keeps its old shape - the last structured line -
-                    # so existing consumers are unaffected. A multi-leaf cluster
-                    # reports one line per leaf, and those go in `returns`.
-                    record["returned"] = returned[-1]
-                    if len(returned) > 1:
-                        record["returns"] = returned
-                record["output_file"] = out_path       # the unbounded half stays on disk
-                if not returned and text:
+                record["output_file"] = out.name
+            text = ""
+            try:
+                with out:
+                    out.seek(0)
+                    text = out.read()
+                returned = _reports(text, clusters[i])
+                record["returned"] = returned[-1]
+                if len(returned) > 1:
+                    record["returns"] = returned
+                actual = {r["item"]: r["files_changed"] for r in returned}
+                if any(set(paths) - set(packs[name]["edit"]) for name, paths in actual.items()):
+                    raise ValueError("worker reported files outside its edit scope")
+                if proc.returncode or any(r["status"] != "ok" for r in returned):
+                    raise ValueError("worker reported failure or exited nonzero")
+                before = snapshots.pop(i)
+                after = _snapshot(tree["path"] if tree else cwd or ".", run_dir, tree)
+                delta = {f for f in before.keys() | after.keys() if before.get(f) != after.get(f)}
+                if delta != {f for files in actual.values() for f in files}:
+                    raise ValueError("on-disk changes differ from worker report")
+                record["status"] = "ok"
+            except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                record["reason"] = str(exc)[:300]
+                if "returned" not in record and text and max_output > 0:
                     record["output_tail"] = text[-max_output:]
+            status[i] = record["status"]
             records.append(record)
             state["items"][label(i)] = record
             _write_state(run_dir, state)
-            m = cluster_msp.get(i)
-            if m in trees and all(status.get(c) == "ok"
-                                  for c, mm in cluster_msp.items() if mm == m):
-                try:
-                    done = finish_msp(trees[m], msps[m], pr_template,
-                                      cwd, base or "HEAD", push_remote)
-                    if done.get("status") in ("committed", "pr-opened", "pr-failed",
-                                              "no-changes"):
-                        finished[m] = trees[m]["branch"]
-                    msp_results.append(done)
-                except (RuntimeError, OSError) as exc:
-                    msp_results.append({"msp": trees[m]["label"],
-                                        "status": "finish-failed",
-                                        "error": str(exc)[:300]})
+            if tree and all(status.get(c) == "ok" for c, mm in cluster_msp.items() if mm == m):
+                msp_results.append(dict(tree, msp=tree["label"], status="review-required"))
         for i in [i for i in pending if doomed(i)]:
             pending.remove(i)
             status[i] = "blocked"
@@ -1764,21 +1809,6 @@ def run_plan(plan_obj, items, exec_template, concurrency=4, dry_run=False,
                 break
             pending.remove(nxt)
             members = clusters[nxt]
-            # Bring every cross-MSP producer's committed work INTO this tree
-            # before the agent starts. Without this the consumer builds against
-            # the base revision and the dependency is honoured in timing only.
-            mine = cluster_msp.get(nxt)
-            for d in edges.get(nxt, []):
-                other = cluster_msp.get(d)
-                if trees and other != mine and other in finished:
-                    merged = subprocess.run(
-                        ["git", "merge", "--no-edit", finished[other]],
-                        cwd=trees[mine]["path"], capture_output=True, text=True)
-                    if merged.returncode != 0:
-                        msp_results.append({
-                            "msp": trees[mine]["label"], "status": "merge-failed",
-                            "from": finished[other],
-                            "error": (merged.stderr or "").strip()[:300]})
             # Prefer the brief the PLAN already carries, so a hand-dispatching
             # orchestrator and --exec send byte-identical instructions.
             prebuilt = briefs.get(nxt) if not prompt_template else None
@@ -1809,17 +1839,16 @@ def run_plan(plan_obj, items, exec_template, concurrency=4, dry_run=False,
                            FANOUT_ITEM=members[0], FANOUT_ITEMS=",".join(members),
                            FANOUT_PLAN_ID=pid, FANOUT_TIER=cluster_tier(nxt),
                            FANOUT_FILES=",".join(files))
-                handles = []
+                snapshots[nxt] = _snapshot(work_cwd or ".", run_dir, tree)
                 if run_dir:
-                    out = open(os.path.join(run_dir, "items",
-                                            "%s.out" % _safe(label(nxt))),
-                               "w", encoding="utf-8")
-                    handles = [out]
-                    proc = subprocess.Popen(argv, cwd=work_cwd, env=env, stdout=out,
-                                            stderr=subprocess.STDOUT)
+                    stem = os.path.join(run_dir, "items", _safe(label(nxt)))
+                    out = open(stem + ".out", "w+", encoding="utf-8")
+                    err = open(stem + ".err", "w", encoding="utf-8")
                 else:
-                    proc = subprocess.Popen(argv, cwd=work_cwd, env=env)
-                running[nxt] = (proc, time.time(), handles)
+                    out = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+                    err = tempfile.TemporaryFile()
+                proc = subprocess.Popen(argv, cwd=work_cwd, env=env, stdout=out, stderr=err)
+                running[nxt] = (proc, time.time(), (out, err))
         if running:
             if not dry_run:
                 time.sleep(poll)
@@ -1828,12 +1857,14 @@ def run_plan(plan_obj, items, exec_template, concurrency=4, dry_run=False,
                 status[i] = "blocked"
                 records.append({"item": label(i), "cluster": label(i),
                                 "items": clusters[i], "status": "blocked",
-                                "reason": "dependencies can no longer be satisfied"})
+                                "reason": "review and integrate cross-MSP producers, then replan"
+                                if trees else "dependencies can no longer be satisfied"})
             pending = []
     counts = defaultdict(int)
     for r in records:
         counts[r["status"]] += 1
-    _write_state(run_dir, state)
+    if not dry_run:
+        _write_state(run_dir, state)
     result = {"plan_id": pid, "concurrency": concurrency,
               "dispatched": records, "summary": dict(counts)}
     if msp_results:
@@ -1933,18 +1964,12 @@ def main():
                          "current branch). One branch per MSP is not optional - "
                          "it is what 'one MSP = one PR' means - so --exec always "
                          "creates them, one worktree each.")
-    ap.add_argument("--pr-exec", dest="pr_template", default=None,
-                    help="command run once per MSP after its LAST cluster "
-                         "succeeds and its branch is pushed, e.g. "
-                         "'gh pr create --draft --base {base} --head {branch} "
-                         "--title {title}'. A failed cluster blocks its MSP, so a "
-                         "half-built MSP never reaches this. Placeholders: "
-                         "{branch} {base} {title} {items}.")
+    ap.add_argument("--pr-exec", dest="pr_template", help="retired, publish separately after reviewing the worktrees")
     ap.add_argument("--worktree-root", default=None,
                     help="where the per-MSP worktrees go (default "
                          ".fanout/trees under the repo root)")
     ap.add_argument("--no-push", action="store_true",
-                    help="commit each MSP branch but do not push it (no PR)")
+                    help="compatibility flag, fanout never publishes")
     ap.add_argument("--no-branches", action="store_true",
                     help="escape hatch: run every cluster in ONE working tree "
                          "with no branches and no PRs. Only for a scratch repo "
@@ -1975,20 +2000,22 @@ def main():
                     help="with --exec: keep the run's STATE on disk here (plan.json, "
                          "state.json, items/<name>.out). Default .fanout/<plan_id>. "
                          "State is written after every completion, so an interrupted "
-                         "run is resumable and a caller need not hold it in context.")
+                         "run can be inspected before replanning.")
     ap.add_argument("--no-run-dir", action="store_true",
-                    help="do not persist run state (worker output goes to this "
-                         "process's stdout instead)")
+                    help="do not persist run state (worker output goes to a "
+                         "temporary file)")
     ap.add_argument("--resume", action="store_true",
-                    help="skip items already recorded ok in --run-dir; refuses to "
-                         "resume across a different plan_id")
+                    help="retired, inspect the prior state and replan")
     ap.add_argument("--max-output-bytes", type=int, default=4000,
                     help="how much of a worker's raw output to keep in the record "
                          "when it returned no structured line (default 4000)")
     ap.add_argument("--no-return-contract", action="store_true",
-                    help="do not ask workers for a structured one-line result "
-                         "(they will return prose, which is what bloats a caller)")
+                    help="retired, execution requires structured results")
     args = ap.parse_args()
+    if args.exec_template and not args.dry_run and (args.pr_template or args.resume or args.no_return_contract):
+        ap.error("execution requires fresh work, structured results and manual publication")
+    if args.concurrency < 1:
+        ap.error("--concurrency must be positive")
     if not args.items and not args.asks:
         ap.error("give --items, or --asks with --recon-exec")
     if args.asks and not args.recon_template:
@@ -2004,13 +2031,13 @@ def main():
                                         run_dir=args.run_dir,
                                         prompt_template=args.recon_prompt_template,
                                         graph_path=args.graph)
+        if not items or any(row.get("error") or row.get("exit") for row in recon_report):
+            print(json.dumps({"recon": recon_report,
+                              "error": "recon incomplete, correct all asks before planning"}, indent=2))
+            raise SystemExit(1)
         if args.emit_items:
             with open(args.emit_items, "w", encoding="utf-8") as f:
                 json.dump(items, f, indent=2)
-        if not items:
-            print(json.dumps({"recon": recon_report,
-                              "error": "recon produced no items"}, indent=2))
-            raise SystemExit(1)
     else:
         with open(args.items, encoding="utf-8") as f:
             items = json.load(f)
@@ -2052,7 +2079,7 @@ def main():
     run_dir = None
     if not args.no_run_dir and not args.dry_run:
         run_dir = args.run_dir or os.path.join(
-            ".fanout", computed.get("plan_id") or plan_id(computed))
+            ".fanout", computed.get("plan_id") or plan_id(computed, items))
     result = run_plan(computed, items, args.exec_template, args.concurrency,
                       args.dry_run, args.prompt_template, run_dir=run_dir,
                       resume=args.resume, max_output=args.max_output_bytes,
