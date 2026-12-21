@@ -1,7 +1,7 @@
 # fanout
 
 Take a list of things you want built, work out what can run at once, and run it —
-one agent per unit of work, one branch and one draft PR per shippable change.
+one worker per cluster, one isolated branch per shippable change.
 
 Pure Python standard library: no dependencies, no network, no assumption about
 which agent or runtime you use.
@@ -10,7 +10,7 @@ which agent or runtime you use.
 python3 fanout.py --asks asks.txt \
   --recon-exec 'your-agent-cli -p {prompt}' \
   --exec 'your-agent-cli -p {prompt}' \
-  --base main --pr-exec 'gh pr create --draft --base {base} --head {branch} --title {title}'
+  --base main
 ```
 
 `asks.txt` is plain text, one request per line. Everything else — which files
@@ -41,7 +41,7 @@ flowchart TB
   M --> C["<b>clusters</b><br/>what one agent owns"]
   C --> T["<b>tier</b><br/>blast radius × complexity"]
   T --> X["<b>--exec</b><br/>one agent per cluster"]
-  X --> P["<b>draft PR</b><br/>per MSP"]
+  X --> P["<b>review worktree</b><br/>per MSP"]
 
   style R fill:#bf872922,stroke:#bf8729
   style M fill:#1f6feb22,stroke:#1f6feb
@@ -102,7 +102,7 @@ It returns:
 | `coalesce` | small tasks cheaper merged into one worker than spawned separately |
 | `shared_context` | files several tasks would each read — read once, share the digest |
 | `verify_mode` | whether a task's check needs a live session or can be offloaded |
-| `plan_id` | a hash, so a run log can be tied to the plan it claims to have run |
+| `plan_id` | a hash of the ordered input items and the plan, excluding recon diagnostics |
 
 **Nothing here is stack-specific.** fanout reasons about edited files and
 declared dependencies, and never about what kind of thing is being built. A
@@ -148,10 +148,8 @@ equality is tried first).
 - Leaves of **one** MSP (fused by a declared `msp`, say) still serialize on a
   shared file: they share one worktree, and two agents editing one file in one
   tree at once is a race no merge reconciles.
-- `--exec`: a cross-MSP touch of a shared file is **not** a collision. `reconcile`
-  reports it as severity `shared-file`, with the integration order, counts it in
-  `shared_overlaps`, and the run does not fail. A touch of any other file another
-  MSP predicted still fails it, exactly as before.
+- Every writer must include shared paths in its own edit list. Sharing
+  changes integration order only. An unexpected edit fails execution.
 
 Use it for files many features append to or edit in disjoint regions. **Never**
 for a file whose shared lines carry one contract: two features that must agree on
@@ -189,21 +187,40 @@ python3 fanout.py --items items.json \
   --exec 'your-agent-cli --prompt {prompt}' --concurrency 4
 ```
 
-It dispatches **one agent per cluster**, up to the concurrency cap. A cluster
-with no dependency starts immediately; one with a dependency starts the moment
-its producer finishes. Priority goes to whatever unblocks the most work.
+It dispatches one agent per cluster, up to the concurrency cap.
+
+For `--plan-file`, supply the original items in the same order. Save them
+with `--emit-items` if you used recon. Regenerate older plans and replan
+after any input change, including an edit to the task or acceptance criteria.
+The Python helper now takes both arguments, `plan_id(plan_obj, items)`.
+Recon reads its report from stdout. With `--run-dir`, diagnostics go to
+`recon/ask-<index>.err`.
 
 Each agent gets its cluster as a JSON brief — its leaves in order, and per leaf
 the task, the files to edit, what to read for context, the acceptance line, and
 per-file notes. That brief is in the plan as `cluster_briefs`, so if you would
 rather spawn the agents yourself, you send exactly what `--exec` would.
 
-**One branch per MSP is not optional** — it is what "one MSP, one PR" means. Each
-MSP gets a git worktree on its own branch off `--base`; its clusters share that
-tree, which is safe because they are file-disjoint by construction. When an MSP's
-last cluster succeeds, its work is committed, pushed, and handed to `--pr-exec`.
-A failed cluster blocks its MSP, so a half-built MSP never commits and never
-opens a PR.
+Each MSP gets a clean worktree off `--base` (default HEAD). Independent trees
+run in parallel. Within one tree the CLI runs one cluster at a time to attribute
+writes. Before accepting a cluster it requires exit zero, exactly one
+`{item, status, files_changed, notes}` JSON line per leaf in order, status
+`ok`, a unique list of relative paths and notes of at most 200 characters.
+Use stdout for reports and stderr for diagnostics. Git-visible changes must
+match the reported paths and each leaf's edit list, including shared files.
+Leave changes unstaged. Check saved plans against the current work-set.
+Ignored files and writes outside the tree are outside this check. Only run
+trusted workers with permission to edit their assigned files.
+
+The executor leaves dirty worktrees in `msps` with `status: review-required`,
+`path`, `branch` and `base`. Review each diff and run your project's checks before
+committing or publishing. Cross-MSP consumers stay blocked with a nonzero
+exit until you integrate the producer and replan the remaining work on the
+updated base. Inspect partial work before a fresh run. The CLI rejects
+`--resume`, `--pr-exec` and `--no-return-contract` during execution.
+`--no-push` is redundant. Reserve `--no-branches` for small disposable scratch
+directories. It runs serially and hashes the directory before and after each
+worker, excluding Git internals and the run directory.
 
 **Route the model off the tier, or the tiering saves nothing.** `--exec`
 substitutes `{model}` from `--tier-models`, so the expensive model runs only
@@ -220,8 +237,6 @@ quietly running that cluster on your agent's default — which is the exact
 failure tiering exists to prevent. `{tier}` substitutes the raw `top`/`cheap` if
 you would rather branch in a wrapper script.
 
-- `--no-push` commits without pushing; `--no-branches` runs everything in one
-  tree, for a scratch or non-git directory.
 - The command template is split into argv **before** substitution, so a prompt
   containing quotes, newlines or `;` can never be reinterpreted as shell syntax.
 - A failure marks its dependents `blocked` and exits non-zero. A green exit is
@@ -234,13 +249,10 @@ capable planner back into single-file execution.
 
 ## What fanout does not do
 
-It stops at open draft PRs. Reviewing the diff, deciding to merge, confirming the
-deploy, and checking the change did what was asked are all somebody else's.
-
-That line is deliberate. Everything fanout does is mechanical and re-runnable
-from the same inputs; everything past it is judgement about whether the work is
-right, which is not a scheduling problem. Merge especially: a scheduler that can
-merge is a scheduler that can merge something wrong.
+Fanout leaves the edits unstaged. If you previously used `--pr-exec`, remove
+that option and move the publication command into your own review workflow.
+Inspect the returned worktree path with `git -C <path> status` and
+`git -C <path> diff`. Review untracked files separately.
 
 ## The honest caveat
 
@@ -252,11 +264,9 @@ So the guarantee is conditional and says so: **the plan is safe if recon was
 right, and you are told when it was not.** Every run reconciles automatically —
 no flag, nothing to remember — comparing predicted files against what each
 cluster reported changing, and a cross-MSP collision exits non-zero even when
-every cluster succeeded. A surprise inside an
-MSP is noise; one that lands in another MSP's files means those two were not
-disjoint and the plan ran a real collision in parallel. (The one exception is a
-file you declared with `--shared-files`: that overlap is expected, so it is
-reported with its integration order and does not fail the run.)
+every cluster succeeded. An unplanned edit inside an
+MSP also fails execution, even when reconciliation labels it as noise. One that lands in another MSP's files means those two were not
+disjoint and the plan ran a real collision in parallel.
 
 Read `--emit-items` before dispatching if the batch is expensive. It writes what
 recon derived so you can correct it before anything is built.
@@ -286,9 +296,8 @@ recon derived so you can correct it before anything is built.
 python3 -m unittest discover -s tests
 ```
 
-150 tests, covering the scheduling algebra, the safety invariants, shared files, and
-the runner
-(including that a prompt full of shell metacharacters stays one argument).
+Tests cover the scheduling algebra, the safety invariants, shared files, and
+the runner (including that a prompt full of shell metacharacters stays one argument).
 
 ## Adapters
 

@@ -11,6 +11,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fanout as fp
 
 
+OK_WORKER = shlex.join([sys.executable, "-c", "import os, json; print(json.dumps(dict("
+                        "item=os.environ['FANOUT_ITEM'],status='ok',files_changed=[],notes='ok')))"])
+
+
 class FanoutPlanTests(unittest.TestCase):
     def test_cluster_items_groups_shared_files(self):
         items = [
@@ -422,7 +426,7 @@ class RunnerTests(unittest.TestCase):
         items = self.ITEMS + [{"name": "SOLO", "files": ["s.py"]}]
         plan_obj = fp.plan(items, None, [])
         # `false` exits non-zero for every item; SOLO still gets its own attempt
-        res = fp.run_plan(plan_obj, items, "false", concurrency=2)
+        res = fp.run_plan(plan_obj, items, "false", branches=False, concurrency=2)
         by_item = {r["item"]: r for r in res["dispatched"]}
         self.assertEqual(by_item["P"]["status"], "failed")
         self.assertEqual(by_item["C1"]["status"], "blocked")
@@ -432,13 +436,13 @@ class RunnerTests(unittest.TestCase):
 
     def test_successful_run_marks_every_item_ok(self):
         plan_obj = fp.plan(self.ITEMS, None, [])
-        res = fp.run_plan(plan_obj, self.ITEMS, "true", concurrency=3)
+        res = fp.run_plan(plan_obj, self.ITEMS, OK_WORKER, branches=False, concurrency=3)
         self.assertEqual(res["summary"]["ok"], 3)
         self.assertTrue(all(r["exit"] == 0 for r in res["dispatched"]))
 
     def test_run_log_ties_back_to_the_plan_it_executed(self):
         plan_obj = fp.plan(self.ITEMS, None, [])
-        res = fp.run_plan(plan_obj, self.ITEMS, "true", concurrency=3)
+        res = fp.run_plan(plan_obj, self.ITEMS, OK_WORKER, branches=False, concurrency=3)
         self.assertEqual(res["plan_id"], plan_obj["plan_id"])
 
     def test_plan_id_is_stable_and_changes_with_the_plan(self):
@@ -477,9 +481,9 @@ class BoundedReturnAndStateTests(unittest.TestCase):
 
     def test_worker_output_goes_to_disk_and_the_record_stays_small(self):
         plan_obj = fp.plan(self.ITEMS, None, [])
-        noisy = 'printf "%s\\n" $(seq 1 500); printf \'{"item":"x","status":"ok"}\\n\''
+        noisy = 'printf "%s\\n" $(seq 1 500); ' + OK_WORKER
         res = fp.run_plan(plan_obj, self.ITEMS, "bash -c %s" % shlex.quote(noisy),
-                          concurrency=2, run_dir=self.dir)
+                          concurrency=2, branches=False, run_dir=self.dir)
         rec = next(r for r in res["dispatched"] if r["item"] == "A")
         self.assertEqual(rec["returned"]["status"], "ok")   # structured half kept
         self.assertNotIn("output_tail", rec)                # bulk NOT in the record
@@ -490,31 +494,29 @@ class BoundedReturnAndStateTests(unittest.TestCase):
         plan_obj = fp.plan([self.ITEMS[0]], None, [])
         res = fp.run_plan(plan_obj, [self.ITEMS[0]],
                           "bash -c %s" % shlex.quote('printf "%s\\n" $(seq 1 900)'),
-                          run_dir=self.dir, max_output=200)
+                          branches=False, run_dir=self.dir, max_output=200)
         rec = res["dispatched"][0]
         self.assertLessEqual(len(rec["output_tail"]), 200)
         self.assertTrue(os.path.exists(rec["output_file"]))
 
     def test_state_is_written_to_disk_with_the_plan(self):
         plan_obj = fp.plan(self.ITEMS, None, [])
-        fp.run_plan(plan_obj, self.ITEMS, "true", run_dir=self.dir)
+        fp.run_plan(plan_obj, self.ITEMS, OK_WORKER, branches=False, run_dir=self.dir)
         self.assertTrue(os.path.exists(os.path.join(self.dir, "plan.json")))
         state = fp.load_state(self.dir)
         self.assertEqual(state["plan_id"], plan_obj["plan_id"])
         self.assertEqual(state["items"]["A"]["status"], "ok")
 
-    def test_resume_skips_completed_work(self):
-        plan_obj = fp.plan(self.ITEMS, None, [])
-        fp.run_plan(plan_obj, self.ITEMS, "true", run_dir=self.dir)
-        # `false` would fail everything - anything already ok must not be re-run
-        again = fp.run_plan(plan_obj, self.ITEMS, "false", run_dir=self.dir, resume=True)
-        self.assertEqual(again["summary"].get("resumed"), 2)
-        self.assertNotIn("failed", again["summary"])
+    def test_resume_does_not_trust_an_old_ok_record(self):
+        pl = fp.plan(self.ITEMS, None, [])
+        fp.run_plan(pl, self.ITEMS, OK_WORKER, branches=False, run_dir=self.dir)
+        with self.assertRaises(ValueError):
+            fp.run_plan(pl, self.ITEMS, "false", branches=False, run_dir=self.dir, resume=True)
 
     def test_resume_refuses_a_different_plan(self):
         """Prior results describe a different work-set; reusing them would report
         work as done that this plan never ran."""
-        fp.run_plan(fp.plan(self.ITEMS, None, []), self.ITEMS, "true", run_dir=self.dir)
+        fp.run_plan(fp.plan(self.ITEMS, None, []), self.ITEMS, OK_WORKER, branches=False, run_dir=self.dir)
         changed = [{"name": "A", "files": ["a.py"]}, {"name": "C", "files": ["c.py"]}]
         with self.assertRaises(ValueError):
             fp.run_plan(fp.plan(changed, None, []), changed, "true",
@@ -523,10 +525,8 @@ class BoundedReturnAndStateTests(unittest.TestCase):
     def test_worker_is_told_which_item_it_is(self):
         """A script worker must not have to parse the prompt to identify itself."""
         plan_obj = fp.plan([self.ITEMS[0]], None, [])
-        res = fp.run_plan(plan_obj, [self.ITEMS[0]],
-                          "bash -c %s" % shlex.quote(
-                              'printf \'{"item":"%s","status":"ok"}\\n\' "$FANOUT_ITEM"'),
-                          run_dir=self.dir)
+        res = fp.run_plan(plan_obj, [self.ITEMS[0]], OK_WORKER,
+                          branches=False, run_dir=self.dir)
         self.assertEqual(res["dispatched"][0]["returned"]["item"], "A")
 
     def test_item_name_cannot_escape_the_run_directory(self):
@@ -718,7 +718,7 @@ class ClusterDispatch(unittest.TestCase):
                  {"name": "b", "files": ["b.py"], "task": "t", "after": ["a"]},
                  {"name": "free", "files": ["c.py"], "task": "t"}]
         pl = self._plan(items)
-        res = fp.run_plan(pl, items, "false")     # every worker exits non-zero
+        res = fp.run_plan(pl, items, "false", branches=False)     # every worker exits non-zero
         by = {r["cluster"]: r for r in res["dispatched"]}
         self.assertEqual(by["a"]["status"], "failed")
         self.assertEqual(by["b"]["status"], "blocked")
@@ -777,6 +777,15 @@ class Recon(unittest.TestCase):
         items, report = fp.run_recon(["add a login form"], self._exec())
         self.assertEqual(sorted(i["name"] for i in items), ["be", "fe"])
         self.assertEqual(report[0]["items"], ["be", "fe"])
+
+    def test_recon_diagnostics_are_separate_from_the_report(self):
+        with open(self.stub, "a") as worker:
+            worker.write("print('[INFO] done', file=sys.stderr)\n")
+        items, report = fp.run_recon(["login"], self._exec(), run_dir=self.tmp)
+        self.assertEqual([i["name"] for i in items], ["be", "fe"])
+        self.assertNotIn("error", report[0])
+        with open(os.path.join(self.tmp, "recon", "ask-0.err")) as diagnostics:
+            self.assertEqual(diagnostics.read().strip(), "[INFO] done")
 
     def test_derived_items_carry_the_brief_into_the_plan(self):
         items, _ = fp.run_recon(["add a login form"], self._exec())
@@ -883,8 +892,10 @@ class BranchPerMSP(unittest.TestCase):
             "    if f:\n"
             "        p = pathlib.Path(f); p.parent.mkdir(parents=True, exist_ok=True)\n"
             "        p.write_text('edited\\n')\n"
-            "print(json.dumps({'item': os.environ['FANOUT_CLUSTER'],"
-            " 'status':'ok', 'files_changed': [], 'notes':'d'}))\n")
+            "for name in os.environ['FANOUT_ITEMS'].split(','):\n"
+            "    files = os.environ['FANOUT_FILES'].split(',')\n"
+            "    if name == 'b': files = ['docs/d.md'] if 'docs/d.md' in files else files\n"
+            "    print(json.dumps(dict(item=name, status='ok',files_changed=files,notes='d')))\n")
 
     def tearDown(self):
         shutil.rmtree(self.repo, ignore_errors=True)
@@ -898,6 +909,65 @@ class BranchPerMSP(unittest.TestCase):
         return pl, fp.run_plan(pl, items, "%s %s" % (sys.executable, self.worker),
                                cwd=self.repo, push_remote=None, **kw)
 
+    def test_zero_exit_is_not_success_without_a_valid_report(self):
+        items = [{"name": "a", "files": ["api/x.py"]},
+                 {"name": "b", "files": ["docs/d.md"], "after": ["a"]}]
+        pl = fp.plan(items, None, [], trajectories=[])
+        valid = dict(item="a", status="ok", files_changed=[], notes="ok")
+        for lines in [[], ["{"], [dict(valid, status="failed")], [dict(valid, item="wrong")],
+                      [valid, valid], [dict(valid, files_changed="wrong")],
+                      [dict(valid, files_changed=["rogue.py"])], [valid, "{"]]:
+            with open(self.worker, "w") as w:
+                w.write("print(%r)\n" % "\n".join(json.dumps(x) if isinstance(x, dict)
+                                                     else x for x in lines))
+            res = fp.run_plan(pl, items, "%s %s" % (sys.executable, self.worker),
+                              cwd=self.repo, poll=0.01, branches=False)
+            self.assertEqual(res["summary"], {"failed": 1, "blocked": 1}, lines)
+
+    def test_cli_zero_exit_negative_controls_and_dependent_dispatch(self):
+        items = [{"name": "a", "files": ["api/x.py"]},
+                 {"name": "b", "files": ["docs/d.md"], "after": ["a"]}]
+        path = os.path.join(self.repo, "items.json")
+        with open(path, "w") as f:
+            json.dump(items, f)
+        for cmd in ("true", "echo " + shlex.quote(json.dumps(dict(
+                item="a", status="failed", files_changed=[], notes="error")))):
+            r = subprocess.run([sys.executable, fp.__file__, "--items", path, "--exec", cmd,
+                                "--no-branches", "--no-run-dir", "--no-trajectories"],
+                               cwd=self.repo, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertEqual(json.loads(r.stdout)["summary"], {"failed": 1, "blocked": 1})
+
+    def test_worktree_detects_an_unreported_write(self):
+        with open(self.worker, "a") as w:
+            w.write("pathlib.Path('unexpected.txt').write_text('oops')\n")
+        _, res = self._run([{"name": "a", "files": ["api/x.py"]},
+                            {"name": "b", "files": ["docs/d.md"], "after": ["a"]}])
+        self.assertEqual(res["summary"], {"failed": 1, "blocked": 1})
+        self.assertFalse(res.get("msps"))
+
+    def test_worker_must_leave_changes_unstaged(self):
+        with open(self.worker, "a") as w:
+            w.write("import subprocess\nsubprocess.run(['git','add','api/x.py'],check=True)\n")
+        _, res = self._run([{"name": "a", "files": ["api/x.py"]}])
+        self.assertEqual(res["summary"], {"failed": 1})
+        self.assertIn("staged", res["dispatched"][0]["reason"])
+
+    def test_partial_recon_never_dispatches(self):
+        with open(os.path.join(self.repo, "asks.txt"), "w") as f:
+            f.write("a\nb\n")
+        for failure in ("sys.exit(1)", "print('{}')", "leaf['after']=['unknown']"):
+            with open(self.worker, "w") as w:
+                w.write("import os,json,sys\nname=os.environ['FANOUT_ASK']\n"
+                        "leaf=dict(name=name, files=[name+'.py'])\n"
+                        "if name=='b': " + failure + "\nprint(json.dumps(dict(items=[leaf])))\n")
+            r = subprocess.run([sys.executable, fp.__file__, "--asks", "asks.txt",
+                                "--recon-exec", shlex.join([sys.executable, self.worker]),
+                                "--exec", "touch dispatched", "--no-branches", "--no-trajectories"],
+                               cwd=self.repo, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(self.repo, "dispatched")))
+
     def test_each_msp_gets_its_own_branch_and_worktree(self):
         items = [{"name": "a", "files": ["api/x.py"], "task": "t"},
                  {"name": "b", "files": ["web/y.tsx"], "task": "t"}]
@@ -907,7 +977,10 @@ class BranchPerMSP(unittest.TestCase):
         self.assertIn("fanout/b", branches)
         self.assertEqual(len(res["msps"]), 2)
         for m in res["msps"]:
-            self.assertEqual(m["status"], "committed")
+            self.assertEqual(m["status"], "review-required")
+            self.assertEqual(self._g(["rev-parse", m["branch"]]).stdout,
+                             self._g(["rev-parse", "main"]).stdout)
+            self.assertTrue(self._g(["-C", m["path"], "status", "--porcelain"]).stdout)
 
     def test_clusters_of_one_msp_share_that_msps_tree(self):
         items = [{"name": "a", "files": ["api/x.py"], "task": "t"},
@@ -916,9 +989,9 @@ class BranchPerMSP(unittest.TestCase):
         pl, res = self._run(items)
         self.assertEqual(len(pl["msps"]), 1)          # `msp` field fused them
         self.assertEqual(len(res["msps"]), 1)         # one branch, one PR
-        self.assertGreater(len(pl["clusters"]), 1)    # still parallel inside
+        self.assertGreater(len(pl["clusters"]), 1)    # separate workers, one writer at a time
 
-    def test_a_failed_cluster_stops_its_msp_from_opening_a_pr(self):
+    def test_a_failed_cluster_prevents_the_review_handoff(self):
         items = [{"name": "a", "files": ["api/x.py"], "task": "t"},
                  {"name": "b", "files": ["web/y.tsx"], "task": "t"}]
         pl = fp.plan(items, None, [], trajectories=[])
@@ -926,36 +999,15 @@ class BranchPerMSP(unittest.TestCase):
         self.assertEqual(res.get("msps", []), [])     # nothing committed
         self.assertEqual(res["summary"].get("failed"), 2)
 
-    def test_a_consumer_sees_its_producers_committed_work(self):
-        """Waiting is not enough. A cross-MSP consumer works in a DIFFERENT
-        tree, so unless the producer's commit is brought in it builds against
-        the base revision and the dependency is honoured in timing only."""
-        probe = os.path.join(self.repo, "probe.py")
-        open(probe, "w").write(
-            "import os, json, pathlib\n"
-            "c = os.environ['FANOUT_CLUSTER']\n"
-            "if c == 'consumer':\n"
-            "    pathlib.Path('seen.txt').write_text(pathlib.Path('api/x.py').read_text())\n"
-            "for f in os.environ.get('FANOUT_FILES','').split(','):\n"
-            "    if f:\n"
-            "        p = pathlib.Path(f); p.parent.mkdir(parents=True, exist_ok=True)\n"
-            "        p.write_text('by ' + c + chr(10))\n"
-            "print(json.dumps({'item': c, 'status':'ok', 'files_changed': [],"
-            " 'notes':'d'}))\n")
-        items = [{"name": "producer", "files": ["api/x.py"], "task": "t"},
-                 {"name": "consumer", "files": ["web/y.tsx"], "task": "t",
-                  "after": ["producer"]}]
-        pl = fp.plan(items, None, [], trajectories=[])
-        fp.run_plan(pl, items, "%s %s" % (sys.executable, probe),
-                    cwd=self.repo, push_remote=None)
-        seen = os.path.join(self.repo, ".fanout", "trees", "consumer", "seen.txt")
-        self.assertTrue(os.path.exists(seen), "consumer never ran")
-        self.assertEqual(open(seen).read().strip(), "by producer")
+    def test_cross_msp_consumer_waits_for_integration(self):
+        items = [{"name": "producer", "files": ["api/x.py"]},
+                 {"name": "consumer", "files": ["web/y.tsx"], "after": ["producer"]}]
+        _, res = self._run(items)
+        self.assertEqual(res["summary"], {"ok": 1, "blocked": 1})
+        self.assertEqual(res["msps"][0]["msp"], "producer")
 
     def test_rerun_reuses_an_existing_branch(self):
-        """A second run, or a --resume after the tree was cleaned up, finds the
-        branch already there. `worktree add -b` errors on that, and refusing to
-        start is wrong when the work is sitting on that branch."""
+        """A clean branch at the base commit can be reused after removing its worktree."""
         self._g(["branch", "fanout/a"])
         trees = fp.prepare_worktrees([["a"]], "main",
                                      os.path.join(self.repo, ".fanout", "t"),
@@ -963,39 +1015,13 @@ class BranchPerMSP(unittest.TestCase):
         self.assertTrue(os.path.isdir(trees[0]["path"]))
         self.assertEqual(trees[0]["branch"], "fanout/a")
 
-    def test_resume_completes_a_batch_with_a_cross_msp_edge(self):
-        """The case --resume exists for. An MSP committed in a PRIOR run must
-        still count as finished, or its consumer waits on something nothing
-        will finish again and is blocked as unsatisfiable."""
-        worker = os.path.join(self.repo, "p.py")
-        open(worker, "w").write(
-            "import os, json, pathlib, sys\n"
-            "c = os.environ['FANOUT_CLUSTER']\n"
-            "if c == 'consumer' and os.environ.get('FAIL') == '1':\n"
-            "    sys.exit(1)\n"
-            "for f in os.environ.get('FANOUT_FILES','').split(','):\n"
-            "    if f:\n"
-            "        p = pathlib.Path(f); p.parent.mkdir(parents=True, exist_ok=True)\n"
-            "        p.write_text('by ' + c + chr(10))\n"
-            "print(json.dumps({'item': c, 'status':'ok', 'files_changed': [],"
-            " 'notes':'d'}))\n")
-        items = [{"name": "producer", "files": ["api/x.py"], "task": "t"},
-                 {"name": "consumer", "files": ["web/y.tsx"], "task": "t",
-                  "after": ["producer"]}]
-        pl = fp.plan(items, None, [], trajectories=[])
-        rd = os.path.join(self.repo, "rd")
-        cmd = "%s %s" % (sys.executable, worker)
-        os.environ["FAIL"] = "1"
-        try:
-            fp.run_plan(pl, items, cmd, cwd=self.repo, run_dir=rd,
-                        push_remote=None)
-        finally:
-            os.environ.pop("FAIL", None)
-        res = fp.run_plan(pl, items, cmd, cwd=self.repo, run_dir=rd,
-                          resume=True, push_remote=None)
-        by = {r["cluster"]: r["status"] for r in res["dispatched"]}
-        self.assertEqual(by["producer"], "resumed")
-        self.assertEqual(by["consumer"], "ok")   # not "blocked"
+    def test_dirty_or_unavailable_worktree_cannot_fall_back_to_shared(self):
+        items = [{"name": "a", "files": ["api/x.py"]}]
+        self._run(items)
+        with self.assertRaises(RuntimeError):
+            self._run(items)
+        with self.assertRaises(RuntimeError):
+            self._run(items, base="missing-ref")
 
     def test_labels_that_slug_alike_get_separate_worktrees(self):
         """`api/users` and `api-users` both slug to `api-users`. Sharing one
@@ -1403,6 +1429,9 @@ class SharedFilesExec(unittest.TestCase):
                     "extra = %r\n"
                     "c = os.environ['FANOUT_CLUSTER']\n"
                     "mine = [f for f in os.environ.get('FANOUT_FILES','').split(',') if f]\n"
+                    "for f in mine + extra.get(c, []):\n"
+                    "    os.makedirs(os.path.dirname(f),exist_ok=True)\n"
+                    "    with open(f, 'a') as out: out.write(c)\n"
                     "print(json.dumps({'item': c, 'status': 'ok',"
                     " 'files_changed': mine + extra.get(c, []), 'notes': 'd'}))\n" % extra)
         return "%s %s" % (sys.executable, path)
@@ -1410,7 +1439,7 @@ class SharedFilesExec(unittest.TestCase):
     def run_it(self, extra, shared=None, items=None):
         items = items or self.ITEMS
         pl = fp.plan(items, None, [], trajectories=[], shared_files=shared)
-        return fp.run_plan(pl, items, self.worker(extra), branches=False,
+        return fp.run_plan(pl, items, self.worker(extra), branches=False, cwd=self.tmp,
                            push_remote=None, run_dir=os.path.join(self.tmp, "rd"))
 
     def cli(self, extra, *flags, items=None):
@@ -1421,13 +1450,62 @@ class SharedFilesExec(unittest.TestCase):
             [sys.executable, os.path.join(os.path.dirname(fp.__file__), "fanout.py"),
              "--items", items_path, "--no-trajectories", "--no-branches",
              "--exec", self.worker(extra), "--run-dir", os.path.join(self.tmp, "rd")]
-            + list(flags), capture_output=True, text=True)
+            + list(flags), capture_output=True, text=True, cwd=self.tmp)
 
     def test_without_the_flag_a_cross_msp_touch_is_a_collision(self):
         rc = self.run_it({"one": ["b/f.py"]})["reconcile"]
         self.assertFalse(rc["clean"])
         self.assertEqual(rc["collisions"], 1)
         self.assertNotIn("shared_overlaps", rc)
+
+    def test_changed_items_cannot_widen_a_saved_brief(self):
+        pl = fp.plan(self.ITEMS, None, [], trajectories=[])
+        items = [dict(self.ITEMS[0], files=["z/f.py"]), *self.ITEMS[1:]]
+        with self.assertRaisesRegex(ValueError, "edit"):
+            fp.run_plan(pl, items, self.worker({}), cwd=self.tmp, branches=False)
+
+    def test_saved_plan_rejects_changed_intent_before_launch(self):
+        items = self.ITEMS[:2]
+        for briefs in (False, True):
+            saved = json.loads(json.dumps(fp.plan(items, None, [], briefs=briefs)))
+            for change in ({"task": "replacement"}, {"acceptance": "new criterion"},
+                           {"after": ["two"]}, {"complexity": "complex"},
+                           {"file_notes": {"a/f.py": "new requirement"}}):
+                with self.subTest(briefs=briefs, change=change):
+                    updated = [dict(items[0], **change), items[1]]
+                    with self.assertRaisesRegex(ValueError, "saved plan"):
+                        fp.run_plan(saved, updated, "touch launched", branches=False,
+                                    poll=0.001, cwd=self.tmp)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "launched")))
+
+    def test_saved_plan_rejects_changed_brief_or_dependency(self):
+        items = [self.ITEMS[0], dict(self.ITEMS[1], after=["one"])]
+        for key in ("prompt", "cluster_after"):
+            saved = json.loads(json.dumps(fp.plan(items, None, [])))
+            if key == "prompt":
+                saved["cluster_briefs"][0]["prompt"] = "old task"
+            else:
+                saved["cluster_after"] = {}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "saved plan"):
+                fp.run_plan(saved, items, "touch launched", branches=False,
+                            poll=0.001, cwd=self.tmp)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "launched")))
+
+    def test_saved_plan_roundtrip_with_recon_and_double_digit_cluster_indexes(self):
+        items = [{"name": str(i), "files": [str(i)], "task": "work",
+                  "after": ["0"] if i else []} for i in range(12)]
+        for briefs in (False, True):
+            saved = json.loads(json.dumps(fp.plan(items, None, [], briefs=briefs)))
+            saved["recon"] = [{"ask": "original request", "exit": 0}]
+            res = fp.run_plan(saved, items, OK_WORKER, cwd=self.tmp, branches=False,
+                              poll=0.001)
+            self.assertEqual(res["summary"], {"ok": 12})
+
+    def test_only_planned_shared_edits_are_allowed(self):
+        planned = [dict(self.ITEMS[0], files=["a/f.py", "b/f.py"]), *self.ITEMS[1:]]
+        self.assertEqual(self.run_it({}, ["b/f.py"], planned)["summary"], {"ok": 4})
+        self.assertEqual(self.run_it({"one": ["b/f.py"]}, ["b/f.py"])["summary"],
+                         {"ok": 3, "failed": 1})
 
     def test_a_collision_only_on_a_shared_file_is_an_expected_overlap(self):
         res = self.run_it({"one": ["b/f.py"]}, shared=["b/f.py"])
@@ -1439,7 +1517,7 @@ class SharedFilesExec(unittest.TestCase):
         self.assertEqual((hit["item"], hit["file"], hit["severity"]),
                          ("one", "b/f.py", "shared-file"))
         self.assertEqual(hit["integration_order"], ["one", "two"])
-        self.assertEqual(res["summary"], {"ok": 4})
+        self.assertEqual(res["summary"], {"ok": 3, "failed": 1})
 
     def test_the_overlap_carries_the_plans_integration_order(self):
         """The MSP that touched the file without predicting it is ordered
@@ -1474,17 +1552,17 @@ class SharedFilesExec(unittest.TestCase):
         pl = fp.plan(self.ITEMS, None, [], trajectories=[], shared_files=["b/f.py"])
         saved = json.loads(json.dumps(pl))
         res = fp.run_plan(saved, self.ITEMS, self.worker({"one": ["b/f.py"]}),
-                          branches=False, push_remote=None,
+                          branches=False, push_remote=None, cwd=self.tmp,
                           run_dir=os.path.join(self.tmp, "rd"))
         self.assertEqual(res["reconcile"]["collisions"], 0)
         self.assertEqual(res["reconcile"]["shared_overlaps"], 1)
 
-    def test_cli_exits_zero_on_a_shared_overlap_and_one_on_any_other(self):
+    def test_cli_rejects_unplanned_edits_even_in_shared_files(self):
         touch_shared = {"one": ["b/f.py"]}
         self.assertEqual(self.cli(touch_shared).returncode, 1)               # today
-        ok = self.cli(touch_shared, "--shared-files", "f.py,b/f.py")
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-        out = json.loads(ok.stdout)
+        unplanned = self.cli(touch_shared, "--shared-files", "f.py,b/f.py")
+        self.assertEqual(unplanned.returncode, 1)
+        out = json.loads(unplanned.stdout)
         self.assertEqual(out["reconcile"]["shared_overlaps"], 1)
         self.assertEqual(out["reconcile"]["findings"][0]["integration_order"],
                          ["one", "two"])

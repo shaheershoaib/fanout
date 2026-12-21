@@ -1,13 +1,4 @@
-# fanout v2 — from a plain work-set to open PRs
-
-## What changes
-
-Today fanout is a scheduler: you hand it items **with their files already
-predicted**, and it clusters and schedules them. Deriving those files lives in
-the caller, which is why fanout alone leaves an adopter writing a harness.
-
-v2 moves that derivation in. Fanout takes plain text asks and carries them to
-open draft PRs. It still never merges, deploys, or verifies.
+# fanout v2 — from a work-set to isolated edits for review
 
 ## Input
 
@@ -59,7 +50,7 @@ flowchart TB
   S --> T["<b>tier</b><br/>blast radius × complexity"]
   T --> D["<b>dispatch</b><br/>one process per cluster"]
   D --> B["clusters converge<br/>into ONE branch per MSP"]
-  B --> P["<b>draft PR</b><br/><i>every cluster returned<br/>status: succeeded</i>"]
+  B --> P["<b>review worktree</b>"]
   D --> C["<b>reconcile</b><br/>predicted vs actual files"]
 
   style R fill:#1f6feb22,stroke:#1f6feb
@@ -125,13 +116,9 @@ sequentially. Everything below follows from that.
    steps. A dependency recon can see belongs in the graph, where it costs one
    sequential step inside a cluster instead of a wrong build.
 5. **Tier** — per cluster, from blast radius *and* complexity (see below).
-6. **Dispatch** — one process per cluster. Every cluster without an `after`
-   edge starts immediately, whatever MSP it belongs to. A cluster with an edge
-   starts once its producer's build has completed. All of an MSP's clusters
-   converge into that MSP's single branch.
-7. **PR** — when an MSP completes, open a draft PR for its branch.
-8. **Reconcile** — compare each cluster's returned `files_changed` against what
-   recon predicted.
+6. **Dispatch** one process per cluster, one writer per worktree.
+7. **Reconcile** worker reports and disk changes before releasing dependents.
+8. **Handoff** the isolated worktree for review.
 
 ## The contract rule
 
@@ -153,44 +140,26 @@ once. It is the only way `contract_group` members may be split.
 
 ## Cross-MSP dependencies
 
-**One run handles the whole batch.** A dependency between MSPs is an *edge*, not
-a barrier: B starts the moment A specifically is done, and no other MSP waits
-with it.
+Each MSP gets a clean worktree off `--base` (default HEAD). Independent trees
+run in parallel. Within one tree the CLI runs one cluster at a time to attribute
+writes. Before accepting a cluster it requires exit zero, exactly one
+`{item, status, files_changed, notes}` JSON line per leaf in order, status
+`ok`, a unique list of relative paths and notes of at most 200 characters.
+Use stdout for reports and stderr for diagnostics. Git-visible changes must
+match the reported paths and each leaf's edit list, including shared files.
+Leave changes unstaged. Check saved plans against the current work-set.
+Ignored files and writes outside the tree are outside this check. Only run
+trusted workers with permission to edit their assigned files.
 
-What B needs from A decides the shape:
-
-**B needs A's interface only.** Nothing is ordered. Pin the contract and build
-both halves in parallel inside one MSP — the contract rule above.
-
-**B needs A's code to exist.** The edge belongs on the **cluster that actually
-needs it**, never on the whole MSP. If one of B's five leaves depends on A, that
-leaf's cluster carries `after: [A]` and B's other four clusters start at t=0.
-An MSP-level `after` is a derived fact — the union of its clusters' edges — and
-never a dispatch gate. Gating all of B on A is a barrier at MSP scope, which is
-the same error waves made one level up.
-
-"Done" means **A's build completed**, not A merged — A's branch already holds
-the code, so no merge is required mid-run. B's PR is still gated on A, since it
-opens only once every B cluster has returned; B's *work* is not.
-
-The branch mechanics are the one part that is not free. B's independent clusters
-run on B's branch off the integration ref, while the dependent cluster needs A's
-code, so B's branch must rebase onto A's branch before that cluster runs — and
-rebasing under running agents invites corruption. **Run the dependent cluster
-last:** wait for A's build *and* B's independent clusters, rebase, then dispatch
-it. B's PR then stacks on A's.
-
-- The stacking risk is real and worth stating: if A's PR changes in review, B
-  rebases again. That is the cost of pipelining instead of waiting for a human.
-- **Fusing stays available** when the two are small enough that one PR is the
-  better unit — the dependency then becomes an edge inside a cluster and one
-  agent walks it. Prefer fusing only when the fused diff is still reviewable
-  (roughly 800 lines, no high-risk boundary crossed mid-way); fusing every
-  dependent pair collapses a batch into one unreviewable PR, which fails the MSP
-  definition from the other direction.
-
-So the batch completes in one run, and the only thing that ever waits is an MSP
-whose producer is genuinely still building.
+The executor leaves dirty worktrees in `msps` with `status: review-required`,
+`path`, `branch` and `base`. Review each diff and run your project's checks before
+committing or publishing. Cross-MSP consumers stay blocked with a nonzero
+exit until you integrate the producer and replan the remaining work on the
+updated base. Inspect partial work before a fresh run. The CLI rejects
+`--resume`, `--pr-exec` and `--no-return-contract` during execution.
+`--no-push` is redundant. Reserve `--no-branches` for small disposable scratch
+directories. It runs serially and hashes the directory before and after each
+worker, excluding Git internals and the run directory.
 
 ## Shared files
 
@@ -256,8 +225,7 @@ without this feature.
 MSP did, is a collision and fails the run. If that file is a declared shared file
 it is instead an *expected* overlap: the finding has severity `shared-file`,
 carries the integration order of the MSPs involved, is counted in
-`shared_overlaps`, and does not affect `clean`, `collisions` or the exit code. Any
-other collision fails exactly as before.
+`shared_overlaps`. This describes risk only. Unauthorized writes fail independently.
 
 **When not to use it.** For files many features append to or edit in disjoint
 regions. Never for a file whose shared lines carry one contract: two leaves that
@@ -303,36 +271,13 @@ v2 keeps **edges** and drops **barriers**. The distinction is the whole point:
 a barrier makes an item wait on unrelated slow neighbours; an edge makes it wait
 only on its actual predecessor.
 
-Inside an MSP there are no edges left to wait on at all. Because a cluster is a
-**connected component** of the dependency graph, every intra-MSP dependency lies
-*inside* some cluster, so all of an MSP's clusters start at once and the MSP is
-done when the last returns.
-
-Between MSPs, a real dependency stays an edge — and it is carried by the single
-cluster that needs it, not by the MSP. Every other cluster in that MSP starts
-immediately (see "Cross-MSP dependencies").
-
-**The cost, stated plainly.** A diamond — `A→B`, `A→C`, `B+C→D` — falls entirely
-into one component, so one agent walks it sequentially and the `B`/`C`
-parallelism is lost. That is the price of an execution model with no waiting
-logic, and it is worth paying: diamonds are rare in a work-set, and a scheduler
-that can stall is a scheduler that can deadlock.
-
-**Cross-MSP ordering is not a counterexample.** An MSP whose producer must merge
-first is a *merge*-ordering concern, handled at the PR level as stacked MSPs —
-and fanout does not merge.
+Use `cluster_after` and apply the worktree and integration constraints above.
 
 ### What happens to the two scheduling outputs
 
-- **`waves` is removed.** It described a barrier that v2 has no way to express
-  and no reason to want. Nothing emits it, nothing reads it.
-- **`ready_after` survives, at two granularities.** Inside a cluster it is the
-  sequence handed to the owning agent, so it knows which leaf to build first.
-  Across MSPs it is the dispatch edge, carried per CLUSTER — the cluster that
-  needs A waits, its siblings do not. Within an MSP it is always empty, because
-  those edges live inside clusters.
-
-So ordering exists exactly where a real dependency exists, and nowhere else.
+Treat `waves` and `ready_after` as legacy planning data when present. Dispatch
+from `cluster_after` and keep the leaf order in each entry in `cluster_briefs`. Review
+and integrate changes from producer MSPs before rebuilding a dependent plan.
 
 ## Item schema
 
@@ -355,9 +300,9 @@ the schema hides that, merge safety silently rests on the weakest item in the
 batch. Low-confidence items may default to serialize; a prediction miss on a
 `structural` item reads as expected rather than as a grouping bug.
 
-`acceptance` exists because the verification consumer pins its acceptance line
-*before* the build, and fanout now owns the build. It travels into the PR body
-so a cold session — days later, after review — still has a test to re-run.
+Each leaf's `acceptance` describes an observable result. The cluster brief
+carries that expectation into the build. Include it in the review handoff
+so the reviewer knows which test to repeat.
 
 ## Floor (when not to plan)
 
@@ -368,29 +313,10 @@ building it directly rather than ceremonially planning a one-agent job.
 A scheduler that always finds parallelism is a scheduler that is wrong
 sometimes. "Do not fan out" is a valid and useful output.
 
-## Completion and PR
+## Completion
 
-Bookkeeping, not judgment. Each cluster carries its MSP id; `state.json` already
-records completions as they land.
-
-An MSP opens its draft PR when **every** member cluster returns
-`status: succeeded`. That is the whole condition.
-
-**fanout does not gate on verification, and must not.** It opens a *draft* PR;
-review happens on it and merge is somewhere else entirely. Whether unproven work
-may proceed is a verification policy, and fanout holds no verification policy —
-it defines no standard, names no tool, and cannot judge a proof. A caller that
-enforces one enforces it at merge, where the decision actually lives.
-
-This is why the return contract carries no proof field. `{item, status,
-files_changed, notes}` is the whole of it.
-
-A failed cluster marks its dependents `blocked`, so its MSP never completes and
-never opens a PR. Partial work stays on the branch, the run-dir names the
-cluster that died, and `--resume` picks it up. No half-shipped MSP.
-
-Review happens **on** the draft PR, not before it. Opening a draft is cheap and
-reversible, and it keeps judgment outside fanout.
+Any failed, blocked, malformed or missing result prevents success.
+Inspect the worktree and logs before replanning.
 
 ## Reconcile
 
@@ -398,7 +324,7 @@ The plan's merge-safety claim rests on recon's prediction. Reconcile checks it
 after the fact:
 
 - predicted vs actual `files_changed`, per cluster;
-- a miss *inside* the MSP is noise;
+- a miss inside the MSP is classified as noise but still fails execution;
 - a miss that **crosses an MSP boundary** means two MSPs were not disjoint and
   the plan parallelized a real collision. Report it loudly, keyed to `plan_id`.
   The exception is a declared shared file: that miss is an expected overlap,
@@ -409,37 +335,7 @@ This is the honest answer to losing determinism. Today's pitch is
 guess. The guarantee changes from *the plan is safe* to **the plan is safe if
 recon was right, and you will be told when it was not.** The README must say so.
 
-## New flags
-
-| flag | does |
-|---|---|
-| `--recon-exec '<cmd>'` | derive items from plain text asks |
-| `--branch-per-msp`     | one branch per MSP, clusters converge into it |
-| `--pr-exec '<cmd>'`    | e.g. `gh pr create --draft --base {base} --head {branch}` |
-| `--base <ref>`         | integration ref for branches and PRs |
-| `--shared-files <e,..>` | files many features edit in disjoint regions; an overlap only there fuses nothing, and `integration_order` says how to merge |
-
-Every one is a shell-out, same pattern as `--exec`. Auth lives in the spawned
-tool (`gh`, the agent CLI), never in fanout: stdlib and offline stay true.
-
 ## Boundary
 
-Fanout does: recon, MSPs, clusters, scheduling, tiering, dispatch, branches,
-draft PRs, resume, reconcile.
-
-Fanout never: merges, deploys, verifies, closes.
-
-Merge stays out for a reason that is not portability — it is a judgment (review
-passed, CI green, blast radius acceptable), and that is the trust boundary.
-Branch, push and PR-open are mechanisms; merge is a decision.
-
-## What this leaves to a consumer
-
-Fanout stops at open draft PRs. Everything after that is a consumer's: reviewing
-the diff, deciding to merge, confirming the deploy carries the merged sha, and
-checking the change actually did what was asked on the running system.
-
-That split is deliberate rather than incidental. Fanout's half is mechanical and
-re-runnable from the same inputs; the other half is judgement about whether the
-work is right, which is not a scheduling problem and does not belong in a
-scheduler.
+The executor stops at the review handoff. The planning and dry-run modes
+do not create branches or publish work.
